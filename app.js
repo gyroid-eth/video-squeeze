@@ -17,8 +17,20 @@ const S = {
   mode: "quality",     // quality | target   (mp4 only)
   audio: "keep",       // keep | mute        (mp4 only)
   lastOutURL: null,
-  trim: { start: 0, end: null }, // seconds; end null = to the end
-  trimDur: null,       // duration backing the trim timeline (seconds)
+  // Cut editor model: only the KEPT segments live in `segs`; cutting a segment
+  // removes it from the bar entirely and pushes a snapshot for Undo.
+  trimDur: null,       // source duration backing the timeline (seconds)
+  segs: [],            // [{ start, end, speed, mute }] — kept source ranges, in order
+  selSeg: 0,           // index of the selected segment
+  playT: 0,            // playhead position (source seconds)
+  undoStack: [],       // snapshots of segs before each cut
+  thumbCache: new Map(), // segment thumbnail data URLs, keyed by source range
+  sheet: null,         // contact-sheet canvas built from the source thumbnails
+  globalSpeed: 1,      // continuous multiplier applied to every clip
+  previewAudio: false, // the user turned the source monitor's sound on
+  _lastMuteAt: 0,      // ignores volumechange events we caused ourselves
+  loadToken: 0,        // guards async thumbnail builds against stale files
+  srcURL: null,        // object URL holding the source preview
 };
 
 // ─────────────────────────── dom ─────────────────────────────
@@ -33,14 +45,19 @@ const logEl = $("log"), logToggle = $("logToggle");
 const resultPanel = $("resultPanel"), resultFrame = $("resultFrame");
 const outSize = $("outSize"), outDelta = $("outDelta"), downloadBtn = $("downloadBtn"), reuseBtn = $("reuseBtn");
 const scaleSel = $("scaleSel"), scaleCustom = $("scaleCustom"), fpsSel = $("fpsSel");
-const speedSel = $("speedSel"), speedCustom = $("speedCustom"), speedHint = $("speedHint");
+const globalSpeed = $("globalSpeed"), globalSpeedNum = $("globalSpeedNum"), globalSpeedVal = $("globalSpeedVal");
+const speedHint = $("speedHint");
+const clipSpeed = $("clipSpeed"), clipSpeedNum = $("clipSpeedNum");
+const clipMuteBtn = $("clipMuteBtn"), clipMuteLbl = $("clipMuteLbl"), ciOut = $("ciOut"), ciEffective = $("ciEffective");
 const crf = $("crf"), crfVal = $("crfVal"), preset = $("preset");
 const targetMB = $("targetMB"), targetBitrate = $("targetBitrate");
 const modeField = $("modeField"), qualityBox = $("qualityBox"), targetBox = $("targetBox"), audioField = $("audioField");
 const toast = $("toast");
-const trimEmpty = $("trimEmpty"), trimWrap = $("trimWrap"), trimStrip = $("trimStrip");
-const maskL = $("maskL"), maskR = $("maskR"), trimBand = $("trimBand"), playhead = $("playhead");
-const trimReadout = $("trimReadout"), trimStartLbl = $("trimStartLbl"), trimEndLbl = $("trimEndLbl"), trimSelLbl = $("trimSelLbl");
+const trimEmpty = $("trimEmpty"), trimWrap = $("trimWrap");
+const segLayer = $("segLayer"), playhead = $("playhead"), trimTools = $("trimTools");
+const splitBtn = $("splitBtn"), cutBtn = $("cutBtn"), undoBtn = $("undoBtn"), tlTotal = $("tlTotal");
+const previewBar = $("previewBar"), previewBtn = $("previewBtn"), previewClock = $("previewClock");
+const clipInspector = $("clipInspector"), trimStartLbl = $("trimStartLbl"), trimEndLbl = $("trimEndLbl"), trimSelLbl = $("trimSelLbl");
 
 // ─────────────────────── helpers ─────────────────────────────
 const fmtBytes = (b) => {
@@ -119,7 +136,23 @@ function loadFile(file) {
   }
   S.file = file;
   S.meta = null;
+  document.body.classList.add("has-source");
+  S.trimDur = null; S.segs = []; S.selSeg = 0; S.playT = 0;
+  S.undoStack = []; S.thumbCache.clear(); S.sheet = null;
+  undoBtn.disabled = true;
+  previewBtn.textContent = "▶ Preview edit";
+  S.previewAudio = false;
+  try { srcVideo.pause(); srcVideo.muted = true; } catch (_) {}
+  const token = ++S.loadToken;
+  syncGlobalSpeedUI(1);
+  clipMuteBtn.classList.remove("on");
+  clipMuteLbl.textContent = "Audio on";
+  trimTools.hidden = true; clipInspector.hidden = true; trimEmpty.hidden = false;
+  previewBar.hidden = true;
+  trimEmpty.textContent = "building timeline…"; trimWrap.hidden = true;
+  if (S.srcURL) URL.revokeObjectURL(S.srcURL);
   const url = URL.createObjectURL(file);
+  S.srcURL = url;
   srcVideo.src = url;
   srcName.textContent = file.name;
   srcSize.textContent = fmtBytes(file.size);
@@ -127,9 +160,17 @@ function loadFile(file) {
   // <video> metadata is a fast path; ffmpeg probe is the reliable fallback.
   srcVideo.onloadedmetadata = () => {
     if (srcVideo.videoWidth) {
-      S.meta = { width: srcVideo.videoWidth, height: srcVideo.videoHeight, duration: srcVideo.duration };
-      srcRes.textContent = `${srcVideo.videoWidth}×${srcVideo.videoHeight}`;
-      srcDur.textContent = fmtDur(srcVideo.duration);
+      // Merge, don't replace: ffmpeg's probe may already have added fps/hasAudio.
+      const m = S.meta || {};
+      S.meta = {
+        width: m.width || srcVideo.videoWidth,
+        height: m.height || srcVideo.videoHeight,
+        duration: (m.duration && isFinite(m.duration)) ? m.duration : srcVideo.duration,
+        fps: m.fps || 0,
+        hasAudio: m.hasAudio ?? null,
+      };
+      srcRes.textContent = `${S.meta.width}×${S.meta.height}`;
+      srcDur.textContent = fmtDur(S.meta.duration);
       updateTargetBitrate();
     }
   };
@@ -138,7 +179,7 @@ function loadFile(file) {
   sourceCard.classList.add("show");
   resultPanel.style.display = "none";
   refreshButton();
-  buildTrimmer(file); // async — fills the scrub timeline when frames are decoded
+  buildTrimmer(file, token); // async — fills the scrub timeline when frames are decoded
 }
 
 drop.addEventListener("click", () => fileInput.click());
@@ -170,24 +211,114 @@ $("audioSeg").addEventListener("click", (e) => {
   S.audio = b.dataset.audio;
   [...e.currentTarget.children].forEach(x => x.classList.toggle("on", x === b));
   updateTargetBitrate();
+  refreshButton();
 });
-crf.addEventListener("input", () => crfVal.textContent = "CRF " + crf.value);
+crf.addEventListener("input", () => { crfVal.textContent = "CRF " + crf.value; paintRange(crf); });
 scaleSel.addEventListener("change", () => {
   scaleCustom.classList.toggle("hidden", scaleSel.value !== "custom");
 });
 [targetMB, fpsSel, scaleSel, scaleCustom].forEach(el => el.addEventListener("input", updateTargetBitrate));
-speedSel.addEventListener("change", () => {
-  speedCustom.classList.toggle("hidden", speedSel.value !== "custom");
-  onSpeedChange();
-});
-speedCustom.addEventListener("input", onSpeedChange);
 
-// playback speed multiplier (1 = normal). Clamped to a sane range.
-function getSpeed() {
-  let v = speedSel.value === "custom" ? Number(speedCustom.value) : Number(speedSel.value);
-  if (!v || v <= 0 || !isFinite(v)) return 1;
-  return Math.min(100, Math.max(0.05, v));
+// global speed: slider + number stay in sync; both apply to every clip
+globalSpeed.addEventListener("input", () => setGlobalSpeed(posToSpeed(globalSpeed.value), "slider"));
+globalSpeedNum.addEventListener("input", () => {
+  const raw = String(globalSpeedNum.value).trim();
+  if (!raw || raw.endsWith(".")) return; // mid-typing
+  const n = Number(raw);
+  if (!isFinite(n) || n < 0.05) return;
+  const v = Math.min(20, n);
+  if (v !== n) globalSpeedNum.value = String(v);
+  setGlobalSpeed(v, "num");
+});
+globalSpeedNum.addEventListener("change", () => {
+  globalSpeedNum.value = String(+clampSpeed(S.globalSpeed).toFixed(2));
+});
+
+// per-clip speed (selected clip only)
+clipSpeed.addEventListener("input", () => setClipSpeed(posToSpeed(clipSpeed.value), "slider"));
+clipSpeedNum.addEventListener("input", () => {
+  const raw = String(clipSpeedNum.value).trim();
+  if (!raw || raw.endsWith(".")) return;
+  const n = Number(raw);
+  if (!isFinite(n) || n < 0.05) return;
+  const v = Math.min(20, n);
+  if (v !== n) clipSpeedNum.value = String(v);
+  setClipSpeed(v, "num");
+});
+clipSpeedNum.addEventListener("change", () => {
+  const s = S.segs[S.selSeg];
+  if (s) clipSpeedNum.value = String(+clampSpeed(s.speed).toFixed(2));
+});
+clipMuteBtn.addEventListener("click", toggleClipMute);
+
+// ─────────────────── cut / speed model ──────────────────────
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const MIN_SEG = 0.08; // seconds — splits closer than this are ignored
+
+const fmtSpeed = (v) => {
+  const n = Number(v) || 1;
+  return (Math.abs(n - Math.round(n)) < 1e-6 ? String(Math.round(n)) : String(+n.toFixed(2))) + "×";
+};
+
+const clampSpeed = (v) => clamp(Number(v) || 1, 0.05, 20);
+const SPEED_MIN = 0.05, SPEED_MAX = 20;
+// logarithmic slider position 0–1000 ⇄ speed; 1× sits near the centre
+const speedToPos = (v) => Math.round(1000 * Math.log(clampSpeed(v) / SPEED_MIN) / Math.log(SPEED_MAX / SPEED_MIN));
+const posToSpeed = (p) => SPEED_MIN * Math.pow(SPEED_MAX / SPEED_MIN, clamp(Number(p) || 0, 0, 1000) / 1000);
+const effSpeed = (s) => clamp((s.speed || 1) * (S.globalSpeed || 1), 0.05, 100);
+
+// paint the filled part of a range input (CSS reads --p)
+function paintRange(el) {
+  if (!el) return;
+  const min = Number(el.min) || 0, max = Number(el.max) || 100, v = Number(el.value) || 0;
+  const p = max > min ? clamp((v - min) / (max - min) * 100, 0, 100) : 0;
+  el.style.setProperty("--p", p.toFixed(2) + "%");
 }
+
+function syncGlobalSpeedUI(v) {
+  S.globalSpeed = clampSpeed(v);
+  globalSpeed.value = String(speedToPos(S.globalSpeed));
+  globalSpeedNum.value = String(+S.globalSpeed.toFixed(2));
+  globalSpeedVal.textContent = S.globalSpeed.toFixed(2) + "×";
+  paintRange(globalSpeed);
+}
+
+function setGlobalSpeed(v, source) {
+  S.globalSpeed = clampSpeed(v);
+  globalSpeed.value = String(speedToPos(S.globalSpeed));
+  if (source !== "num") globalSpeedNum.value = String(+S.globalSpeed.toFixed(2));
+  globalSpeedVal.textContent = S.globalSpeed.toFixed(2) + "×";
+  paintRange(globalSpeed);
+  renderTrimmer();
+  updateTargetBitrate();
+  refreshButton();
+}
+
+function syncClipSpeedUI(v) {
+  const val = clampSpeed(v);
+  clipSpeed.value = String(speedToPos(val));
+  if (document.activeElement !== clipSpeedNum) clipSpeedNum.value = String(+val.toFixed(2));
+  paintRange(clipSpeed);
+}
+
+function setClipSpeed(v, source) {
+  const s = S.segs[S.selSeg];
+  if (!s) return;
+  s.speed = clampSpeed(v);
+  renderTrimmer();
+  updateTargetBitrate();
+  refreshButton();
+}
+
+function toggleClipMute() {
+  const s = S.segs[S.selSeg];
+  if (!s) return;
+  s.mute = !s.mute;
+  renderTrimmer();
+  refreshButton();
+  showToast(s.mute ? "Clip muted — global audio unchanged." : "Clip audio on.");
+}
+
 // ffmpeg atempo only accepts 0.5–2.0 per stage; chain stages for anything outside that.
 function atempoChain(speed) {
   let s = speed; const parts = [];
@@ -196,12 +327,122 @@ function atempoChain(speed) {
   parts.push("atempo=" + s.toFixed(6));
   return parts.join(",");
 }
-function onSpeedChange() {
-  const sp = getSpeed();
-  try { srcVideo.playbackRate = Math.min(16, Math.max(0.0625, sp)); } catch (_) {}
-  const len = selectionLength();
-  speedHint.textContent = (sp !== 1 && len) ? `→ ${fmtClock(len / sp)} output` : (sp !== 1 ? `${sp}×` : "playback rate");
-  updateTargetBitrate();
+
+function segsReady() { return !!(S.trimDur && S.segs.length); }
+
+const segOutLen = (s) => (s.end - s.start) / effSpeed(s);
+const totalOut = () => S.segs.reduce((a, s) => a + segOutLen(s), 0);
+const keptSource = () => S.segs.reduce((a, s) => a + (s.end - s.start), 0);
+const removedTime = () => (S.trimDur ? Math.max(0, S.trimDur - keptSource()) : 0);
+
+function resetSegs(speed = 1) {
+  if (!S.trimDur) { S.segs = []; return; }
+  S.segs = [{ start: 0, end: S.trimDur, speed, mute: false }];
+  S.selSeg = 0;
+  S.playT = 0;
+  S.undoStack = [];
+  S.thumbCache.clear();
+}
+
+// index of the kept segment containing source time t; -1 = inside a cut gap
+function segIndexAtSource(t) {
+  for (let i = 0; i < S.segs.length; i++) {
+    const s = S.segs[i];
+    if (t >= s.start - 1e-6 && t <= s.end + 1e-6) return i;
+  }
+  return -1;
+}
+
+function segIndexAtOutput(u) {
+  let acc = 0;
+  for (let i = 0; i < S.segs.length; i++) {
+    const L = segOutLen(S.segs[i]);
+    if (u <= acc + L + 1e-9) return i;
+    acc += L;
+  }
+  return S.segs.length - 1;
+}
+
+// source time -> output time (a cut gap collapses to the junction)
+function sourceToOutput(t) {
+  let acc = 0;
+  for (const s of S.segs) {
+    if (t < s.start) return acc;
+    if (t <= s.end) return acc + (t - s.start) / effSpeed(s);
+    acc += segOutLen(s);
+  }
+  return acc;
+}
+
+// output time -> source time
+function outputToSource(u) {
+  const T = totalOut();
+  u = clamp(u, 0, T);
+  let acc = 0;
+  for (const s of S.segs) {
+    const L = segOutLen(s);
+    if (u <= acc + L) return s.start + (u - acc) * effSpeed(s);
+    acc += L;
+  }
+  const last = S.segs[S.segs.length - 1];
+  return last ? last.end : 0;
+}
+
+function splitAt(t) {
+  if (!segsReady()) return false;
+  const i = segIndexAtSource(t);
+  if (i < 0) return false;
+  const s = S.segs[i];
+  if (t - s.start < MIN_SEG || s.end - t < MIN_SEG) return false;
+  S.segs.splice(i + 1, 0, { start: t, end: s.end, speed: s.speed, mute: !!s.mute });
+  s.end = t;
+  S.selSeg = i + 1;
+  return true;
+}
+
+// remove the selected segment from the bar; a snapshot keeps it undoable
+function cutSelected() {
+  if (!segsReady()) return false;
+  if (S.segs.length <= 1) {
+    showToast("The last clip stays — Reset restores the full clip.");
+    return false;
+  }
+  const i = S.selSeg;
+  const s = S.segs[i];
+  if (!s) return false;
+  S.undoStack.push({ seg: { ...s }, index: i, playT: S.playT });
+  if (S.undoStack.length > 50) S.undoStack.shift();
+  S.segs.splice(i, 1);
+  S.selSeg = Math.min(i, S.segs.length - 1);
+
+  // if the playhead was inside the removed range, land on the next kept piece
+  if (S.playT >= s.start - 1e-6 && S.playT <= s.end + 1e-6) {
+    const nxt = S.segs.findIndex(x => x.start >= s.end - 1e-6);
+    if (nxt >= 0) { S.selSeg = nxt; S.playT = S.segs[nxt].start; }
+    else { S.selSeg = S.segs.length - 1; S.playT = S.segs[S.selSeg].end; }
+    try { srcVideo.currentTime = S.playT; } catch (_) {}
+  }
+
+  renderTrimmer(); updateTargetBitrate(); refreshButton();
+  showToast(`Cut ${fmtClock(s.start)}–${fmtClock(s.end)} · Undo to restore`);
+  return true;
+}
+
+function undoCut() {
+  const snap = S.undoStack.pop();
+  if (!snap) return false;
+  const at = clamp(snap.index, 0, S.segs.length);
+  S.segs.splice(at, 0, snap.seg);
+  S.selSeg = at;
+  renderTrimmer(); updateTargetBitrate(); refreshButton();
+  showToast("Restored the last cut.");
+  return true;
+}
+
+// first kept segment starting after t — used to skip cut gaps during preview
+function nextSegStart(t) {
+  const seg = S.segs.find(s => s.start > t + 1e-4);
+  return seg ? seg.start : null;
 }
 
 function applyFormatUI() {
@@ -221,23 +462,14 @@ function applyFormatUI() {
   updateTargetBitrate();
 }
 
-// length of the (possibly trimmed) selection, seconds — or null if duration unknown
-function selectionLength() {
-  const D = finiteDur(); if (!D) return null;
-  const start = (S.trim && S.trim.start > 0) ? S.trim.start : 0;
-  const end = (S.trim && S.trim.end > 0) ? Math.min(S.trim.end, D) : D;
-  return Math.max(0.1, end - start);
-}
-
 function updateTargetBitrate() {
-  const len = selectionLength();
   if (S.format !== "mp4" || S.mode !== "target") { targetBitrate.textContent = "—"; return; }
   const mb = Number(targetMB.value);
-  if (!mb || !len) { targetBitrate.textContent = len ? "—" : "needs duration"; return; }
-  const outDur = len / getSpeed(); // speed changes the final running time → changes bitrate
+  const outDur = totalOut();
+  if (!mb || !outDur) { targetBitrate.textContent = outDur ? "—" : "needs duration"; return; }
   const totalBits = mb * 8 * 1024 * 1024 * 0.97;
   const audioBits = (S.audio === "mute" ? 0 : 128000) * outDur;
-  let vK = Math.max(50, Math.floor((totalBits - audioBits) / outDur / 1000));
+  const vK = Math.max(50, Math.floor((totalBits - audioBits) / outDur / 1000));
   targetBitrate.textContent = "≈ " + vK + "k video";
 }
 
@@ -257,7 +489,15 @@ function refreshButton() {
   convertBtn.disabled = !can;
   if (!S.ready) goSub.textContent = "engine still loading…";
   else if (!S.file) goSub.textContent = "load a video first";
-  else goSub.textContent = S.format === "gif" ? "→ animated GIF" : (S.mode === "target" ? "→ MP4 at target size" : "→ compressed MP4");
+  else {
+    const base = S.format === "gif" ? "→ animated GIF" : (S.mode === "target" ? "→ MP4 at target size" : "→ compressed MP4");
+    const bits = [base];
+    if (S.audio === "mute") bits.push("· all muted");
+    else if (S.segs.some(s => s.mute)) bits.push("· clip mute");
+    const removed = removedTime();
+    if (removed > 0.01) bits.push(`· removed ${fmtClock(removed)} → ${fmtClock(totalOut())}`);
+    goSub.textContent = bits.join(" ");
+  }
 }
 
 // ─────────────────────── progress ────────────────────────────
@@ -273,19 +513,24 @@ function updateProgress(p) {
 // variable-frame-rate with an inflated r_frame_rate tag (e.g. 120) that, left unconstrained,
 // makes the encoder emit a 120fps file that plays as slow-motion on 60Hz players.
 async function probeMeta(ff, inName) {
-  if (S.meta && S.meta.width && isFinite(S.meta.duration) && S.meta.fps) return;
+  if (S.meta && S.meta.width && isFinite(S.meta.duration) && S.meta.fps && S.meta.hasAudio != null) return;
   const before = logEl.textContent.length;
   try { await ff.exec(["-hide_banner", "-i", inName]); } catch (_) {} // -i with no output exits non-zero by design
   const txt = logEl.textContent.slice(before);
   const dm = txt.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
   const rm = txt.match(/Video:.*?,\s*(\d{2,5})x(\d{2,5})/);
   const fm = txt.match(/,\s*([\d.]+)\s*fps\b/); // average fps from the Video: stream line
+  const hasAudio = /Stream #\d+:\d+.*Audio:/.test(txt);
   let width = S.meta?.width, height = S.meta?.height, duration = S.meta?.duration, fps = S.meta?.fps;
   if (rm) { width = +rm[1]; height = +rm[2]; }
   if (dm) duration = (+dm[1]) * 3600 + (+dm[2]) * 60 + parseFloat(dm[3]);
   if (fm && parseFloat(fm[1]) > 0) fps = parseFloat(fm[1]);
-  if (width || (duration && isFinite(duration)) || fps) {
-    S.meta = { width: width || 0, height: height || 0, duration: (duration && isFinite(duration)) ? duration : 0, fps: fps || 0 };
+  if (width || (duration && isFinite(duration)) || fps || hasAudio) {
+    S.meta = {
+      width: width || 0, height: height || 0,
+      duration: (duration && isFinite(duration)) ? duration : 0,
+      fps: fps || 0, hasAudio,
+    };
     if (width) srcRes.textContent = `${width}×${height || "?"}`;
     if (duration && isFinite(duration)) srcDur.textContent = fmtDur(duration);
   }
@@ -297,9 +542,16 @@ function grabThumbs(file, count) {
   return new Promise((resolve, reject) => {
     const v = document.createElement("video");
     v.preload = "auto"; v.muted = true; v.playsInline = true;
-    v.src = URL.createObjectURL(file);
+    const thumbURL = URL.createObjectURL(file);
+    v.src = thumbURL;
     let done = false;
-    const fail = (e) => { if (!done) { done = true; reject(e || new Error("decode failed")); } };
+    const fail = (e) => {
+      if (!done) {
+        done = true;
+        URL.revokeObjectURL(thumbURL);
+        reject(e || new Error("decode failed"));
+      }
+    };
     v.onerror = () => fail(v.error || new Error("video error"));
     v.onloadedmetadata = async () => {
       try {
@@ -320,44 +572,68 @@ function grabThumbs(file, count) {
           thumbs.push(cv.toDataURL("image/jpeg", 0.6));
         }
         done = true;
+        URL.revokeObjectURL(thumbURL);
         resolve({ thumbs, dur });
       } catch (e) { fail(e); }
     };
   });
 }
 
-async function buildTrimmer(file) {
-  S.trim = { start: 0, end: null }; S.trimDur = null;
-  trimEmpty.hidden = false; trimEmpty.textContent = "building timeline…";
-  trimWrap.hidden = true; trimReadout.hidden = true; playhead.hidden = true;
-  let info;
-  try { info = await grabThumbs(file, 14); }
-  catch (e) {
-    log("timeline thumbnails unavailable: " + e, true);
-    trimEmpty.hidden = false;
-    trimEmpty.textContent = "scrub preview unavailable — the whole clip will be used";
-    return;
-  }
-  S.trimDur = info.dur;
-  S.trim = { start: 0, end: null };
-  trimStrip.innerHTML = "";
-  info.thumbs.forEach(d => { const img = new Image(); img.src = d; img.draggable = false; trimStrip.appendChild(img); });
-  trimEmpty.hidden = true; trimWrap.hidden = false; trimReadout.hidden = false;
-  layoutTrim();
+// turn the sampled frames into one wide contact sheet we can slice per segment
+function buildSheet(thumbs) {
+  return Promise.all(thumbs.map(src => new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => res(im);
+    im.onerror = () => rej(new Error("thumb load failed"));
+    im.src = src;
+  }))).then(ims => {
+    const w = ims[0].naturalWidth || 168;
+    const h = ims[0].naturalHeight || 94;
+    const cv = document.createElement("canvas");
+    cv.width = w * ims.length; cv.height = h;
+    const ctx = cv.getContext("2d");
+    ims.forEach((im, i) => ctx.drawImage(im, i * w, 0, w, h));
+    return cv;
+  });
 }
 
-function layoutTrim() {
-  const dur = S.trimDur; if (!dur) return;
-  const a = Math.max(0, (S.trim.start || 0) / dur);
-  const b = Math.min(1, (S.trim.end != null ? S.trim.end : dur) / dur);
-  maskL.style.width = (a * 100) + "%";
-  maskR.style.width = ((1 - b) * 100) + "%";
-  trimBand.style.left = (a * 100) + "%";
-  trimBand.style.right = ((1 - b) * 100) + "%";
-  trimStartLbl.textContent = fmtClock(S.trim.start || 0);
-  trimEndLbl.textContent = fmtClock(S.trim.end != null ? S.trim.end : dur);
-  const full = (S.trim.start || 0) < 0.05 && S.trim.end == null;
-  trimSelLbl.textContent = full ? "full clip" : (fmtClock(selectionLength()) + " selected");
+async function buildTrimmer(file, token) {
+  S.trimDur = null; S.segs = []; S.selSeg = 0; S.playT = 0;
+  S.sheet = null; S.thumbCache.clear(); S.undoStack = [];
+  trimHint.textContent = "click to seek · split · cut · drag seams";
+  trimEmpty.hidden = false; trimEmpty.textContent = "building timeline…";
+  previewBar.hidden = true;
+  trimWrap.hidden = true; trimTools.hidden = true; clipInspector.hidden = true; playhead.hidden = true;
+  const fail = (e) => {
+    log("timeline thumbnails unavailable: " + e, true);
+    // Even without thumbnails, the cut editor is usable if we know the duration.
+    const dur = finiteDur() || (isFinite(srcVideo.duration) ? srcVideo.duration : 0);
+    if (!dur) {
+      trimEmpty.hidden = false;
+      trimEmpty.textContent = "timeline unavailable — this file can still be encoded as a whole";
+      return;
+    }
+    if (token !== S.loadToken) return;
+    S.sheet = null;
+    S.trimDur = dur;
+    resetSegs(1);
+    trimEmpty.hidden = true; trimWrap.hidden = false;
+    renderTrimmer();
+    trimHint.textContent = "thumbnails unavailable · cut points still work";
+  };
+  let info;
+  try { info = await grabThumbs(file, 14); }
+  catch (e) { fail(e); return; }
+  if (token !== S.loadToken) return; // a different file was loaded while thumbs decoded
+  S.trimDur = info.dur;
+  let sheet = null;
+  try { sheet = await buildSheet(info.thumbs); }
+  catch (e) { log("timeline sheet unavailable: " + e, true); }
+  if (token !== S.loadToken) return;
+  S.sheet = sheet;
+  resetSegs(1);
+  trimEmpty.hidden = true; trimWrap.hidden = false;
+  renderTrimmer();
 }
 
 const fmtClock = (s) => {
@@ -366,73 +642,339 @@ const fmtClock = (s) => {
   return `${m}:${String(sec).padStart(2, "0")}.${d}`;
 };
 
-function seekPreview(t) {
-  try { srcVideo.pause(); srcVideo.currentTime = Math.max(0, t || 0); } catch (_) {}
-  setPlayhead((t || 0) / (S.trimDur || 1));
-}
-function setPlayhead(frac) {
-  if (!S.trimDur) return;
+function updatePlayheadUI() {
+  const T = totalOut();
+  if (!S.trimDur || !T) {
+    playhead.hidden = true;
+    previewClock.textContent = "0:00.0 / 0:00.0";
+    return;
+  }
   playhead.hidden = false;
-  playhead.style.left = (Math.max(0, Math.min(1, frac)) * 100) + "%";
+  playhead.style.left = (clamp(sourceToOutput(S.playT) / T, 0, 1) * 100) + "%";
+  previewClock.textContent = `${fmtClock(sourceToOutput(S.playT))} / ${fmtClock(T)}`;
+}
+
+// a small, cached thumbnail strip for one kept source range
+function segmentThumb(seg) {
+  const key = seg.start.toFixed(3) + "|" + seg.end.toFixed(3);
+  const hit = S.thumbCache.get(key);
+  if (hit) return hit;
+  const W = 512, H = 96;
+  const cv = document.createElement("canvas");
+  cv.width = W; cv.height = H;
+  const ctx = cv.getContext("2d");
+  if (S.sheet && S.trimDur) {
+    const sx = clamp(seg.start / S.trimDur * S.sheet.width, 0, S.sheet.width - 1);
+    const sw = clamp((seg.end - seg.start) / S.trimDur * S.sheet.width, 1, S.sheet.width - sx);
+    ctx.drawImage(S.sheet, sx, 0, sw, S.sheet.height, 0, 0, W, H);
+  } else {
+    ctx.fillStyle = "#151519";
+    ctx.fillRect(0, 0, W, H);
+  }
+  const url = cv.toDataURL("image/jpeg", 0.72);
+  S.thumbCache.set(key, url);
+  if (S.thumbCache.size > 240) S.thumbCache.delete(S.thumbCache.keys().next().value);
+  return url;
+}
+
+// repaint the OUTPUT timeline: cut pieces are gone, kept pieces sit flush
+function renderTrimmer() {
+  const dur = S.trimDur;
+  if (!dur || !S.segs.length) return;
+  segLayer.innerHTML = "";
+  const T = totalOut() || 1;
+  let acc = 0;
+
+  S.segs.forEach((s, i) => {
+    const L = segOutLen(s);
+    const w = Math.max(0.0008, L / T);
+    const gapBefore = i > 0 && s.start > S.segs[i - 1].end + 1e-4;
+    const d = document.createElement("div");
+    d.className = "tl-seg" + (i === S.selSeg ? " sel" : "") + (gapBefore ? " after-cut" : "");
+    d.style.left = (acc / T * 100) + "%";
+    d.style.width = (w * 100) + "%";
+    d.style.backgroundImage = `url("${segmentThumb(s)}")`;
+    const eff = effSpeed(s);
+    d.title = `source ${fmtClock(s.start)}–${fmtClock(s.end)} · ${fmtSpeed(eff)} → ${fmtClock(L)}` + (s.mute ? " · muted" : "");
+    if (w > 0.05) {
+      const tag = document.createElement("span");
+      tag.className = "tl-tag";
+      tag.textContent = w > 0.11 ? `${fmtSpeed(eff)} · ${fmtClock(L)}` : fmtSpeed(eff);
+      d.appendChild(tag);
+    }
+    if (s.mute) {
+      const b = document.createElement("span");
+      b.className = "tl-mute";
+      b.textContent = "M";
+      b.title = "clip muted";
+      d.appendChild(b);
+    }
+    segLayer.appendChild(d);
+    acc += L;
+  });
+
+  // seams: draggable only where the source is still contiguous and speeds match
+  acc = 0;
+  for (let i = 1; i < S.segs.length; i++) {
+    const prev = S.segs[i - 1], next = S.segs[i];
+    acc += segOutLen(prev);
+    if (Math.abs(prev.end - next.start) > 1e-4) continue;     // this is a cut, not a seam
+    if (Math.abs(effSpeed(prev) - effSpeed(next)) > 1e-6) continue;
+    const e = document.createElement("div");
+    e.className = "tl-edge";
+    e.style.left = (acc / T * 100) + "%";
+    e.dataset.i = String(i);
+    e.title = "drag to move this cut point";
+    segLayer.appendChild(e);
+  }
+  trimTools.hidden = false; clipInspector.hidden = false; previewBar.hidden = false;
+
+  const sel = S.segs[S.selSeg] || S.segs[0];
+  const idx = S.segs.indexOf(sel) + 1;
+  const eff = effSpeed(sel);
+  trimStartLbl.textContent = fmtClock(sel.start);
+  trimEndLbl.textContent = fmtClock(sel.end);
+  trimSelLbl.textContent = `clip ${idx}/${S.segs.length}`;
+  ciOut.textContent = `out ${fmtClock(segOutLen(sel))}`;
+  ciEffective.textContent = `${fmtSpeed(eff)} eff`;
+  ciEffective.title = `clip ${fmtSpeed(sel.speed)} × global ${fmtSpeed(S.globalSpeed)} = ${fmtSpeed(eff)} effective`;
+  tlTotal.innerHTML = `output <b>${fmtClock(totalOut())}</b> · removed ${fmtClock(removedTime())}`;
+
+  splitBtn.disabled = !canSplit(S.playT);
+  cutBtn.disabled = S.segs.length <= 1;
+  undoBtn.disabled = !S.undoStack.length;
+
+  syncClipSpeedUI(sel.speed);
+  clipMuteLbl.textContent = sel.mute ? "Muted" : "Audio on";
+  clipMuteBtn.classList.toggle("on", !!sel.mute);
+  clipMuteBtn.title = sel.mute ? "Unmute this clip" : "Mute just this clip";
+  globalSpeedVal.textContent = S.globalSpeed.toFixed(2) + "×";
+  speedHint.textContent = `→ ${fmtClock(totalOut())} total`;
+  try { srcVideo.playbackRate = clamp(eff, 0.0625, 16); } catch (_) {}
+
+  updatePlayheadUI();
+}
+
+function canSplit(t) {
+  if (!segsReady()) return false;
+  const i = segIndexAtSource(t);
+  if (i < 0) return false;
+  const s = S.segs[i];
+  return (t - s.start >= MIN_SEG) && (s.end - t >= MIN_SEG);
+}
+
+function seekPreview(t) {
+  if (!S.trimDur) return;
+  t = clamp(t, 0, S.trimDur);
+  S.playT = t;
+  try { srcVideo.pause(); srcVideo.currentTime = t; } catch (_) {}
+  updatePlayheadUI();
+}
+
+function doSplit() {
+  if (!segsReady()) return;
+  if (splitAt(S.playT)) {
+    renderTrimmer(); updateTargetBitrate(); refreshButton();
+  } else {
+    showToast("Move the playhead inside a segment — not within 0.08s of a seam.");
+  }
+}
+
+function doCut() {
+  if (!segsReady()) return;
+  cutSelected();
+}
+
+function doUndo() {
+  if (!segsReady()) return;
+  undoCut();
+}
+
+// play the edited sequence: only kept segments, each at its own speed
+function togglePreview() {
+  if (!segsReady()) return;
+  if (!srcVideo.paused) { srcVideo.pause(); return; }
+  let t = clamp(S.playT, 0, S.trimDur);
+  const last = S.segs[S.segs.length - 1];
+  if (last && t >= last.end - 0.03) t = S.segs[0].start; // at the end → replay from the top
+  let i = segIndexAtSource(t);
+  if (i < 0) { // parked inside a cut gap → start at the next kept piece
+    const nxt = nextSegStart(t);
+    t = nxt != null ? nxt : S.segs[0].start;
+    i = segIndexAtSource(t);
+  }
+  if (i < 0) return;
+  S.playT = t;
+  try { srcVideo.currentTime = t; } catch (_) {}
+  srcVideo.playbackRate = clamp(effSpeed(S.segs[i]), 0.0625, 16);
+  applyPreviewAudio(i);
+  updatePlayheadUI();
+  srcVideo.play();
+}
+
+// the source monitor is muted by default; once the user enables sound, apply
+// global mute and the current clip's mute to the preview too
+function setPreviewMute(m) {
+  if (!srcVideo || srcVideo.muted === m) return;
+  S._lastMuteAt = performance.now();
+  srcVideo.muted = m;
+}
+
+function applyPreviewAudio(i) {
+  const muted = !S.previewAudio || S.audio === "mute" || (i >= 0 && !!S.segs[i]?.mute);
+  setPreviewMute(muted);
 }
 
 function initTrimUI() {
   let drag = null;
-  const fracOf = (clientX, rect) => Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+  const fracOf = (clientX, rect) => clamp((clientX - rect.left) / rect.width, 0, 1);
 
   trimWrap.addEventListener("pointerdown", (e) => {
     if (!S.trimDur) return;
     const rect = trimWrap.getBoundingClientRect();
-    const handle = e.target.closest(".tl-handle");
-    const f = fracOf(e.clientX, rect);
-    if (handle) {
-      drag = { type: handle.dataset.h, rect };
+    const T = totalOut();
+    if (!T) return;
+    const edge = e.target.closest(".tl-edge");
+    if (edge) {
+      drag = { type: "edge", i: Number(edge.dataset.i), rect };
     } else {
-      const a = (S.trim.start || 0) / S.trimDur, b = (S.trim.end != null ? S.trim.end : S.trimDur) / S.trimDur;
-      if (f > a && f < b) drag = { type: "band", rect, grab: f, a, b };
-      else { seekPreview(f * S.trimDur); return; } // click outside band = scrub
+      const u = fracOf(e.clientX, rect) * T;
+      S.selSeg = segIndexAtOutput(u);
+      seekPreview(outputToSource(u));
+      renderTrimmer();
+      drag = { type: "scrub", rect };
     }
-    trimWrap.setPointerCapture(e.pointerId);
+    try { trimWrap.setPointerCapture(e.pointerId); } catch (_) {}
+    trimWrap.parentElement?.classList.add("dragging");
     e.preventDefault();
   });
 
   trimWrap.addEventListener("pointermove", (e) => {
     if (!drag) return;
-    const dur = S.trimDur, gap = Math.max(0.15, dur * 0.008);
-    const f = fracOf(e.clientX, drag.rect);
-    if (drag.type === "l") {
-      const endS = S.trim.end != null ? S.trim.end : dur;
-      S.trim.start = Math.max(0, Math.min(f * dur, endS - gap));
-      seekPreview(S.trim.start);
-    } else if (drag.type === "r") {
-      let endS = Math.min(dur, Math.max(f * dur, (S.trim.start || 0) + gap));
-      S.trim.end = endS >= dur - 0.04 ? null : endS;
-      seekPreview(endS);
-    } else if (drag.type === "band") {
-      const len = drag.b - drag.a;
-      let na = Math.max(0, Math.min(1 - len, drag.a + (f - drag.grab)));
-      S.trim.start = na * dur;
-      const nb = na + len;
-      S.trim.end = nb >= 1 - 0.0006 ? null : nb * dur;
+    const T = totalOut();
+    if (!T) return;
+    const u = fracOf(e.clientX, drag.rect) * T;
+    if (drag.type === "edge") {
+      const i = drag.i, prev = S.segs[i - 1], next = S.segs[i];
+      if (!prev || !next) return;
+      if (Math.abs(prev.end - next.start) > 1e-4) return;
+      if (Math.abs(effSpeed(prev) - effSpeed(next)) > 1e-6) return;
+      let C = 0;
+      for (let k = 0; k < i - 1; k++) C += segOutLen(S.segs[k]);
+      const nt = clamp(prev.start + (u - C) * effSpeed(prev),
+        prev.start + MIN_SEG, next.end - MIN_SEG);
+      prev.end = nt; next.start = nt;
+      S.selSeg = i;
+      seekPreview(nt);
+      renderTrimmer();
+      updateTargetBitrate();
+    } else {
+      const i = segIndexAtOutput(u);
+      if (i !== S.selSeg) {
+        S.selSeg = i;
+        seekPreview(outputToSource(u));
+        renderTrimmer();
+      } else {
+        seekPreview(outputToSource(u));
+      }
     }
-    layoutTrim();
-    updateTargetBitrate();
   });
 
-  const stop = (e) => { if (drag) { drag = null; try { trimWrap.releasePointerCapture(e.pointerId); } catch (_) {} } };
+  const stop = (e) => {
+    if (drag) {
+      drag = null;
+      try { trimWrap.releasePointerCapture(e.pointerId); } catch (_) {}
+    }
+    trimWrap.parentElement?.classList.remove("dragging");
+  };
   trimWrap.addEventListener("pointerup", stop);
   trimWrap.addEventListener("pointercancel", stop);
 
-  $("trimReset").addEventListener("click", () => {
-    if (!S.trimDur) return;
-    S.trim = { start: 0, end: null };
-    layoutTrim(); updateTargetBitrate();
+  // double-click a segment to cut it out of the bar
+  trimWrap.addEventListener("dblclick", (e) => {
+    if (!S.trimDur || e.target.closest(".tl-edge")) return;
+    const rect = trimWrap.getBoundingClientRect();
+    const T = totalOut();
+    if (!T) return;
+    S.selSeg = segIndexAtOutput(fracOf(e.clientX, rect) * T);
+    doCut();
   });
 
-  // playhead follows the preview while it plays
-  srcVideo.addEventListener("timeupdate", () => {
-    if (S.trimDur && !srcVideo.paused) setPlayhead(srcVideo.currentTime / S.trimDur);
+  splitBtn.addEventListener("click", doSplit);
+  cutBtn.addEventListener("click", doCut);
+  undoBtn.addEventListener("click", doUndo);
+  previewBtn.addEventListener("click", togglePreview);
+  $("trimReset").addEventListener("click", () => {
+    if (!S.trimDur) return;
+    resetSegs(1);
+    syncGlobalSpeedUI(1);
+    renderTrimmer(); updateTargetBitrate(); refreshButton();
   });
+
+  // keep the playhead in sync; skip cut gaps and follow per-segment speed on play
+  let previewRAF = 0;
+  const previewTick = () => {
+    if (srcVideo.paused) { previewRAF = 0; return; }
+    if (S.trimDur && S.segs.length) {
+      const t = srcVideo.currentTime;
+      S.playT = t;
+      const i = segIndexAtSource(t);
+      applyPreviewAudio(i);
+      if (i < 0) {
+        const nxt = nextSegStart(t);
+        if (nxt != null) {
+          try { srcVideo.currentTime = nxt; } catch (_) {}
+          S.playT = nxt;
+        } else {
+          srcVideo.pause();
+        }
+      } else {
+        const sp = clamp(effSpeed(S.segs[i]), 0.0625, 16);
+        if (Math.abs(srcVideo.playbackRate - sp) > 0.01) {
+          try { srcVideo.playbackRate = sp; } catch (_) {}
+        }
+      }
+    }
+    updatePlayheadUI();
+    previewRAF = requestAnimationFrame(previewTick);
+  };
+  srcVideo.addEventListener("volumechange", () => {
+    if (performance.now() - S._lastMuteAt < 150) return; // our own programmatic mute
+    S.previewAudio = !srcVideo.muted;
+  });
+  srcVideo.addEventListener("play", () => {
+    previewBtn.textContent = "⏸ Pause";
+    cancelAnimationFrame(previewRAF);
+    previewRAF = requestAnimationFrame(previewTick);
+  });
+  srcVideo.addEventListener("pause", () => { previewBtn.textContent = "▶ Preview edit"; });
+  srcVideo.addEventListener("ended", () => { previewBtn.textContent = "▶ Preview edit"; });
+  srcVideo.addEventListener("timeupdate", () => {
+    if (S.trimDur && srcVideo.paused) { S.playT = srcVideo.currentTime; updatePlayheadUI(); }
+  });
+  srcVideo.addEventListener("seeked", () => {
+    if (S.trimDur) { S.playT = srcVideo.currentTime; updatePlayheadUI(); }
+  });
+}
+
+// Build the trim → speed → concat filter chain for the kept segments.
+// Every segment is forced to the same fps/SAR before concat so the concat
+// filter accepts the links (setpts alone leaves them at different rates).
+function cutGraph(active, { fps, withAudio }) {
+  const parts = [];
+  active.forEach((s, i) => {
+    const st = s.start.toFixed(3), en = s.end.toFixed(3);
+    const eff = effSpeed(s);
+    const sp = eff.toFixed(6);
+    parts.push(`[0:v]trim=start=${st}:end=${en},setpts=(PTS-STARTPTS)/${sp},fps=${fps},setsar=1[v${i}]`);
+    if (withAudio) {
+      const mute = s.mute ? ",volume=0" : "";
+      parts.push(`[0:a]atrim=start=${st}:end=${en},asetpts=PTS-STARTPTS,${atempoChain(eff)}${mute}[a${i}]`);
+    }
+  });
+  const inputs = active.map((_, i) => withAudio ? `[v${i}][a${i}]` : `[v${i}]`).join("");
+  parts.push(`${inputs}concat=n=${active.length}:v=1:a=${withAudio ? 1 : 0}[vcat]${withAudio ? "[acat]" : ""}`);
+  return parts;
 }
 
 // ─────────────────────── convert ─────────────────────────────
@@ -466,70 +1008,74 @@ async function convert() {
     await ff.writeFile(inName, await fetchFile(S.file));
     await probeMeta(ff, inName);
 
-    const D = finiteDur(); // seconds or null
+    const D = finiteDur();
+    // The timeline was built from the browser's duration; ffmpeg's probe is
+    // authoritative, so stretch/shrink the segment times if they disagree.
+    if (D && S.trimDur && Math.abs(S.trimDur - D) > 0.25) {
+      const k = D / S.trimDur;
+      S.segs.forEach(s => { s.start *= k; s.end *= k; });
+      S.trimDur = D;
+      if (S.segs.length) renderTrimmer();
+    }
+    if (!S.segs.length) { S.trimDur = D || 0; resetSegs(1); }
+    const dur = D || S.trimDur;
 
-    // trim (input seeking) — driven by the visual timeline handles
-    const start = (S.trim && S.trim.start > 0) ? S.trim.start : 0;
-    let end = (S.trim && S.trim.end > 0) ? S.trim.end : null;
-    if (end != null && D && end > D) end = D;
-    if (end != null && D && end >= D - 0.04) end = null; // at the very end = full
-    let lenForBitrate = null;
-    if (end != null) lenForBitrate = Math.max(0.1, end - start);
-    else if (D) lenForBitrate = Math.max(0.1, D - start);
-    // Both -ss and -t go on the INPUT side (before -i) so they bound the *source*
-    // window that's read. If -t were placed after -i (output side), it would be
-    // measured on the post-filter output timeline — and `setpts` (speed) rescales
-    // that timeline, so at 2x the output -t would overrun the trim end (read twice
-    // as much source) and at 0.5x it would cut the segment short. Input-side -t is
-    // independent of speed. (See logs: trim+speed bug, 2026-06-29.)
-    const pre = [];
-    if (start > 0) pre.push("-ss", String(start));
-    if (end != null) pre.push("-t", String(Math.max(0.1, end - start)));
-    else if (start > 0 && D) pre.push("-t", String(Math.max(0.1, D - start)));
-    const post = [];
+    const active = S.segs
+      .map(s => ({
+        start: clamp(s.start, 0, dur || s.end),
+        end: clamp(s.end, 0, dur || s.end),
+        speed: clampSpeed(s.speed || 1),
+        mute: !!s.mute,
+      }))
+      .filter(s => s.end - s.start > 0.02);
+    if (!active.length) { showToast("Nothing left to encode — Reset restores the full clip."); return; }
 
+    const lastEnd = Math.max(...active.map(s => s.end));
+    const inputBound = (dur && lastEnd < dur - 0.05) ? ["-t", lastEnd.toFixed(3)] : [];
     const w = targetWidth();
     const fpsExplicit = fpsSel.value === "source" ? null : Number(fpsSel.value);
     // Force a constant output frame rate. For "keep original" we use the source's
     // AVERAGE fps (capped at 60) — never the raw r_frame_rate tag, which for VFR
     // screen recordings is often 120 and yields a slow-motion / bloated result.
     const mp4Fps = fpsExplicit || (S.meta && S.meta.fps ? Math.min(60, Math.round(S.meta.fps)) : 30);
-
-    // speed: setpts retimes video (PTS *= 1/speed), atempo retimes audio (pitch-preserved)
-    const speed = getSpeed();
-    const speedVF = speed !== 1 ? `setpts=${(1 / speed).toFixed(6)}*PTS` : null;
+    const outDur = active.reduce((a, s) => a + segOutLen(s), 0);
 
     let outName, mime;
     if (S.format === "gif") {
       outName = "output.gif"; mime = "image/gif";
       const gw = w || (S.meta && S.meta.width ? evenDown(S.meta.width) : 480);
       const gfps = fpsExplicit || 12;
-      const vf = `${speedVF ? speedVF + "," : ""}fps=${gfps},scale=${gw}:-1:flags=lanczos`;
+      const pal = cutGraph(active, { fps: gfps, withAudio: false });
+      pal.push(`[vcat]scale=${gw}:-1:flags=lanczos,palettegen=stats_mode=diff[pal]`);
       pLabel.textContent = "building palette…";
-      await ff.exec([...pre, "-i", inName, ...post, "-vf", `${vf},palettegen=stats_mode=diff`, "-y", "palette.png"]);
+      await ff.exec([...inputBound, "-i", inName, "-filter_complex", pal.join(";"),
+        "-map", "[pal]", "-y", "palette.png"]);
+
+      const g = cutGraph(active, { fps: gfps, withAudio: false });
+      g.push(`[vcat]scale=${gw}:-1:flags=lanczos[gv]`);
+      g.push(`[gv][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle[gifout]`);
       pLabel.textContent = "rendering GIF…";
       updateProgress(0);
-      await ff.exec([...pre, "-i", inName, ...post, "-i", "palette.png",
-        "-lavfi", `${vf}[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle`,
-        "-y", outName]);
+      await ff.exec([...inputBound, "-i", inName, "-i", "palette.png", "-filter_complex", g.join(";"),
+        "-map", "[gifout]", "-y", outName]);
       try { await ff.deleteFile("palette.png"); } catch (_) {}
     } else {
       outName = "output.mp4"; mime = "video/mp4";
-      const filters = [];
-      if (speedVF) filters.push(speedVF);
-      if (mp4Fps) filters.push(`fps=${mp4Fps}`);
-      if (w) filters.push(`scale=${w}:-2`);
-      const args = [...pre, "-i", inName, ...post];
-      if (filters.length) args.push("-vf", filters.join(","));
+      const withAudio = S.audio !== "mute" && S.meta?.hasAudio === true;
+      const parts = cutGraph(active, { fps: mp4Fps, withAudio });
+      let vmap = "[vcat]";
+      if (w) { parts.push(`[vcat]scale=${w}:-2[vout]`); vmap = "[vout]"; }
+
+      const args = [...inputBound, "-i", inName, "-filter_complex", parts.join(";"), "-map", vmap];
+      if (withAudio) args.push("-map", "[acat]", "-c:a", "aac", "-b:a", "128k");
+      else args.push("-an");
       args.push("-c:v", "libx264", "-preset", preset.value, "-pix_fmt", "yuv420p");
       if (S.mode === "target") {
-        // speed changes the final running time, which is what determines size at a given bitrate
-        const outDur = (lenForBitrate && isFinite(lenForBitrate)) ? lenForBitrate / speed : null;
         if (outDur) {
           const mb = Number(targetMB.value) || 8;
           const totalBits = mb * 8 * 1024 * 1024 * 0.97;
-          const audioBits = (S.audio === "mute" ? 0 : 128000) * outDur;
-          let vK = Math.max(50, Math.floor((totalBits - audioBits) / outDur / 1000));
+          const audioBits = (withAudio ? 128000 : 0) * outDur;
+          const vK = Math.max(50, Math.floor((totalBits - audioBits) / outDur / 1000));
           args.push("-b:v", vK + "k", "-maxrate", vK + "k", "-bufsize", (vK * 2) + "k");
         } else {
           args.push("-crf", "26");
@@ -537,11 +1083,6 @@ async function convert() {
         }
       } else {
         args.push("-crf", crf.value);
-      }
-      if (S.audio === "mute") args.push("-an");
-      else {
-        args.push("-c:a", "aac", "-b:a", "128k");
-        if (speed !== 1) args.push("-af", atempoChain(speed)); // keep audio in sync, pitch preserved
       }
       args.push("-movflags", "+faststart", "-y", outName);
       pLabel.textContent = "encoding H.264…";
@@ -611,6 +1152,17 @@ logToggle.addEventListener("click", () => {
 });
 
 window.addEventListener("keydown", (e) => {
+  const tag = (document.activeElement?.tagName || "").toLowerCase();
+  const typing = tag === "input" || tag === "textarea" || tag === "select";
+  if (!typing && S.trimDur && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+    e.preventDefault(); doUndo(); return;
+  }
+  if (!typing && S.trimDur && (e.key === "s" || e.key === "S") && !e.metaKey && !e.ctrlKey) {
+    e.preventDefault(); doSplit(); return;
+  }
+  if (!typing && S.trimDur && (e.key === "Delete" || e.key === "Backspace")) {
+    e.preventDefault(); doCut(); return;
+  }
   if (e.key === "Enter" && !convertBtn.disabled && e.target.tagName !== "TEXTAREA") {
     if (document.activeElement.tagName !== "INPUT" || e.metaKey || e.ctrlKey) convert();
   }
@@ -619,6 +1171,10 @@ window.addEventListener("keydown", (e) => {
 // ─────────────────────── go ───────────────────────────────────
 // expose for diagnostics / scripted verification
 window.__VS = S;
+window.__VSF = { doSplit, doCut, doUndo, render: renderTrimmer, resetSegs, totalOut, seekPreview, setGlobalSpeed, setClipSpeed, toggleClipMute };
 initTrimUI();
 applyFormatUI();
+syncGlobalSpeedUI(1);
+paintRange(crf);
+paintRange(clipSpeed);
 boot();

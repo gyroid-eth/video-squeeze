@@ -9,14 +9,16 @@ Convert/compress video to **MP4 (H.264)** or **GIF**. Powered by [ffmpeg.wasm](h
 
 - 🔒 **100% ローカル / 100% local** — no upload, no CDN, no telemetry. Works with Wi-Fi off.
 - 🧰 **依存ゼロ / zero install** — needs only Python 3 (standard library) and a browser.
+- ✂️ **区間カット & 区間ごとの速度 / multi-cut + per-cut speed** — タイムラインを分割して不要な部分を削除し、残した区間ごとに別々の速度を設定できます。
+- 🔇 **クリップ単位ミュートと全体ミュート / per-clip + global mute** — 右パネルは全クリップに効く設定、タイムライン下のツールバーは選択中クリップ専用です。
 - 🎬 入力は **MOV / MP4 / M4V / MKV / WEBM / AVI**（H.264・H.265/HEVC・VP9・MPEG-4 を検証済み）。
 
-![VIDEOSQUEEZE のUI — 左に動画をドロップ、右で設定 / Drop a video on the left, configure on the right](docs/img/hero.png)
+![VIDEOSQUEEZE の編集画面 — タイムラインでカット、クリップごとの速度とミュート / The editor: cut on the timeline, per-clip speed and mute](docs/img/hero.jpg)
 
-動画をドロップ → フォーマット・画質を選ぶ → **SQUEEZE** → ダウンロード。下は 4.5 MB のクリップを **1.37 MB（−68%）** に圧縮した例（すべてローカル処理）。
-*Drop a video → pick format/quality → **SQUEEZE** → download. Below: a 4.5 MB clip compressed to 1.37 MB (−68%), entirely locally.*
+動画をドロップ → 不要部分をカット → フォーマット・画質を選ぶ → **SQUEEZE** → ダウンロード。下は 2.5 MB のデモクリップを **5.8秒・960px に編集して 271 KB（−89%）** にした例（すべてローカル処理）。
+*Drop a video → cut what you don't need → pick format/quality → **SQUEEZE** → download. Below: a 2.5 MB demo reel edited to 5.8 s at 960 px and compressed to 271 KB (−89%), entirely locally.*
 
-![圧縮結果 — 元より68%小さく / Result panel: 68% smaller than the original](docs/img/result.png)
+![圧縮結果 — 元より89%小さく / Result panel: 89% smaller than the original](docs/img/result.jpg)
 
 ---
 
@@ -61,17 +63,29 @@ python3 serve.py
 ### 使い方
 
 1. 動画をドロップ（または「Choose file」）
-2. 右パネルで設定
+2. タイムラインでカット編集（任意）
+   - クリック／ドラッグで再生ヘッドを移動し、**✂ Split** でその位置を分割
+   - 区間をクリックして選び、**⌫ Cut** で出力から削除。カットした部分はバーから消え、残りが詰めて表示されます（**↺ Undo** / `Ctrl`+`Z` で復元）
+   - 区間の境界（縦線）はドラッグで移動（同じ速度で連続している区間のみ）、**Reset** で全カット・クリップ速度・クリップミュートを解除
+   - タイムライン下のツールバーで、選択中クリップの **Speed**（対数スライダー + 数値入力）と **Audio on / Muted**（クリップ単位のミュート）を設定
+   - **▶ Preview edit** で、残した区間だけをそれぞれの速度で通し再生。`0:00.0 / 0:12.3` のように出力時間も表示されます（動画の再生ボタンでも同じ動作。スピーカーをONにすると、全体ミュートとクリップミュートもプレビューに反映されます）
+3. 右パネルで設定（**すべて全クリップに適用**）
    - **Output format** … MP4 か GIF
    - **Compression mode**（MP4のみ）
      - *Quality* … CRF スライダー（18=高画質/大 ↔ 34=低画質/小）+ エンコード速度
      - *Target size* … 目標 MB を入れると、長さからビットレートを自動計算
    - **Scale** … 出力幅。アスペクト比は維持。元より大きい値を選んでも拡大はしない
    - **Frame rate** … fps を落とすとさらに軽くなる（GIF は特に効く）
-   - **Audio**（MP4のみ）… Keep(AAC) / Mute
-   - **Trim** … タイムラインの両端ハンドルをドラッグして範囲指定（帯の外をクリックでスクラブ）。任意。倍速と併用しても正しくトリムされます
-3. **SQUEEZE** を押す → 進捗バー → 結果プレビュー → **Download**
-4. 「Use result as new source」で出力をそのまま次の入力にして再圧縮も可能
+   - **Speed** … 全クリップに掛かる倍率。対数スライダー + 数値入力で 0.05×〜20× を連続指定。実際の速度は「クリップ速度 × 全体速度」
+   - **Audio** … 全体の Keep(AAC) / Mute。クリップ個別のミュートはタイムライン下のツールバー
+4. **SQUEEZE** を押す → 進捗バー → 結果プレビュー → **Download**
+5. 「Use result as new source」で出力をそのまま次の入力にして再圧縮も可能
+
+### カット編集のUI
+
+![カット編集 — Split / Cut / Undo / Clip speed / クリップミュート](docs/img/cut.jpg)
+
+タイムラインには残した区間だけが並びます。`Split` で分割、`Cut` で区間を削除、`Undo` で復元。選択中クリップの速度とミュートはツールバーで調整します。
 
 ### 対応している入力フォーマット
 
@@ -96,6 +110,10 @@ python3 serve.py
 
 - **MP4**: `libx264`。Quality は `-crf`、Target size は `-b:v`（長さから算出した平均ビットレート、単一パス）。`-movflags +faststart` でストリーミング向きに。
 - **GIF**: `palettegen` → `paletteuse`（lanczos縮小 + Bayerディザ）の2パスで、単純変換より大幅に綺麗。
+- **カット編集は 1 パス**: 残す区間ごとに `trim` + `setpts`（速度）と `atrim` + `atempo`（音声、ピッチ保持）を組み、`concat` で連結する `-filter_complex` を1回だけ実行します。区間ごとに速度が違っても、映像と音声は同期したままつながります。速度は「クリップ速度 × 全体速度」で、出力タイムラインとプレビューにも同じ実効速度を使います。
+- **ミュートは2段階**: 右パネルの全体ミュートは音声トラック自体を作りません（`-an`）。クリップ単位のミュートは、その区間の音声チェーンに `volume=0` を足すだけなので、無音のままタイミングと concat の同期は崩れません。
+- タイムラインは**出力ベース**です。カットした区間はバーから消え、残った区間が出力時間の比率で並びます。各区間のサムネイルは、元動画から作ったコンタクトシートを切り出して表示しています。
+- **▶ Preview edit** は元動画の `<video>` を使いつつ、カット区間をシークで飛ばし、区間ごとに `playbackRate` を変えて「編集後の通し」を再生します（書き出しはしません）。
 - エンジン本体（ffmpeg.wasm + core）は `vendor/` に**ローカル同梱**（約 31 MB）。@ffmpeg/ffmpeg が内部で**同一オリジンの Worker** を起動する必要があり、CDN 直リンクだと COOP/COEP 下でブロックされるため。**動画データもエンジンも一切ネットワークに出ません**。
 - 解像度・長さの取得はブラウザの `<video>` ではなく **ffmpeg 自身でプローブ**しているので、プレビューのデコードに失敗してもエンコードは動きます（ボタンが固まらない）。
 - エンコードは **シングルスレッドの core** を Web Worker 上で実行。マルチスレッド core は速いものの、(1) タブをバックグラウンドにすると pthread が止まる、(2) 一部入力で `function signature mismatch` クラッシュ、という不安定さがあったため採用していません。
@@ -109,6 +127,7 @@ python3 serve.py
 
 - 巨大ファイル（数 GB）はブラウザのメモリ上限に当たることがあります。スクリーン録画〜数百 MB なら快適。
 - Target size は単一パスなので、目標 MB に対して誤差が出ます（特に圧縮しやすい内容では目標より小さく仕上がる）。精密にしたい場合は 2 パス化の余地あり。
+- カット編集のタイムラインはブラウザの `<video>` でデコードできる形式が必要です。デコードできない形式ではタイムラインが出ず、全体をエンコードします（MOV / MP4 / HEVC は実機で確認済み）。
 
 ### テスト（再現方法）
 
@@ -173,17 +192,29 @@ python3 serve.py
 ### Usage
 
 1. Drop a video in (or click "Choose file").
-2. Configure in the right panel:
+2. Edit cuts on the timeline (optional):
+   - Click / drag to move the playhead, then press **✂ Split** to split at that point
+   - Click a segment, then **⌫ Cut** to remove it. Cut pieces disappear and the remaining pieces close up (**↺ Undo** / `Ctrl`+`Z` restores)
+   - Drag a seam (the vertical line between segments) to move a cut point (only between contiguous segments at the same speed); **Reset** clears all cuts, clip speeds and clip mutes
+   - In the toolbar under the timeline, set the selected clip's **Speed** (log slider + number) and **Audio on / Muted** (per-clip mute)
+   - **▶ Preview edit** plays only the kept pieces at their own speeds, with an output-time clock like `0:00.0 / 0:12.3` (the video's own play button does the same; turn the speaker on and global/clip mute is reflected in the preview too)
+3. Configure in the right panel (**these apply to every clip**):
    - **Output format** — MP4 or GIF
    - **Compression mode** (MP4 only)
      - *Quality* — CRF slider (18 = high quality/large ↔ 34 = low/small) + encoder speed
      - *Target size* — enter a target MB; bitrate is computed from the duration
    - **Scale** — output width; aspect ratio preserved; never upscales beyond the source
    - **Frame rate** — lowering fps shrinks the file further (especially for GIF)
-   - **Audio** (MP4 only) — Keep (AAC) / Mute
-   - **Trim** — drag the timeline's end handles to select a range (click outside the band to scrub). Optional. Works correctly together with Speed
-3. Press **SQUEEZE** → progress bar → result preview → **Download**.
-4. "Use result as new source" feeds the output back in for another pass.
+   - **Speed** — a multiplier applied to all clips: log slider + number, continuously from 0.05× to 20×. Effective speed is clip speed × global speed
+   - **Audio** — global Keep (AAC) / Mute. Per-clip mute lives in the toolbar under the timeline
+4. Press **SQUEEZE** → progress bar → result preview → **Download**.
+5. "Use result as new source" feeds the output back in for another pass.
+
+### Cut editor
+
+![Cut editor — Split / Cut / Undo / Clip speed / per-clip mute](docs/img/cut.jpg)
+
+The bar shows only the kept pieces. Split, cut a segment out, undo it, then set the selected clip's speed and mute in the toolbar.
 
 ### Supported input formats
 
@@ -208,6 +239,10 @@ The table below lists formats **verified end-to-end** through the app itself (20
 
 - **MP4**: `libx264`. Quality uses `-crf`; Target size uses `-b:v` (average bitrate derived from duration, single pass). `-movflags +faststart` for streaming-friendly output.
 - **GIF**: a two-pass `palettegen` → `paletteuse` (lanczos downscale + Bayer dither), much cleaner than a naive conversion.
+- **Cuts are one pass**: for every kept segment, a single `-filter_complex` builds `trim` + `setpts` (speed) and `atrim` + `atempo` (audio, pitch preserved), then joins them with `concat`. Per-segment speeds stay in sync with the audio. Speed is computed as clip speed × global speed, and the same effective value drives the output timeline and preview.
+- **Two mute layers**: global mute in the right panel skips the audio track entirely (`-an`); per-clip mute appends `volume=0` to that segment's audio chain, keeping silence in sync through `concat`.
+- The timeline is **output-based**: cut pieces disappear and the kept pieces are laid out by their output duration. Each segment's thumbnail is sliced from a contact sheet made from the source.
+- **▶ Preview edit** reuses the source `<video>`: it seeks over cut gaps and sets `playbackRate` per segment to play the edited sequence (no re-encode).
 - The engine (ffmpeg.wasm + core) is **bundled locally** in `vendor/` (~31 MB). `@ffmpeg/ffmpeg` starts a **same-origin Worker**, which a CDN link would break under COOP/COEP — so **neither your video nor the engine ever touches the network.**
 - Resolution/duration are probed by **ffmpeg itself**, not the browser `<video>` element, so encoding still works even if the preview fails to decode.
 - Encoding runs the **single-threaded core** in a Web Worker. The multithreaded core is faster but (1) its pthreads stall when the tab is backgrounded and (2) it crashed with `function signature mismatch` on some inputs — so it's intentionally not used.
@@ -221,6 +256,7 @@ The table below lists formats **verified end-to-end** through the app itself (20
 
 - Very large files (multiple GB) can hit the browser's memory ceiling. Screen recordings up to a few hundred MB are comfortable.
 - Target size is single-pass, so the result deviates from the target MB (often smaller for compressible content). Two-pass is possible if you need precision.
+- The cut timeline needs a format the browser `<video>` element can decode. If it can't, no timeline is shown and the whole clip is encoded (MOV / MP4 / HEVC verified).
 
 ### Testing (how to reproduce)
 
